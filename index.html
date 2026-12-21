@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>リール生成</title>
+<style>
+  :root { --theme:#c8553d; --bg:#faf7f2; --card:#fff; --ink:#2b2b2b; --sub:#6b665f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 system-ui,sans-serif; }
+  main { max-width:480px; margin:0 auto; padding:16px; }
+  h1 { font-size:20px; margin:4px 0; }
+  .note { color:var(--sub); font-size:13px; }
+  .card { background:var(--card); border-radius:16px; padding:14px; margin:12px 0; }
+  button, .btn { display:block; width:100%; padding:16px; margin:8px 0; border:2px solid var(--theme);
+    border-radius:14px; background:var(--theme); color:#fff; font-size:17px; font-weight:700; text-align:center; }
+  .sub-btn { background:#fff; color:var(--theme); }
+  button:disabled, .btn.disabled { opacity:.4; pointer-events:none; }
+  [hidden] { display:none !important; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td { padding:3px 0; vertical-align:top; word-break:break-all; }
+  td:first-child { color:var(--sub); width:45%; }
+  progress { width:100%; height:12px; accent-color:var(--theme); }
+  video { width:100%; max-height:70vh; border-radius:12px; background:#000; }
+  #error { border:2px solid var(--theme); white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>リール生成</h1>
+  <p class="note">動画は端末の外に出ません。ライブラリだけネットから読み込みます。</p>
+
+  <label class="btn" id="pickLabel">動画を選ぶ<input id="pick" type="file" accept="video/*" hidden></label>
+
+  <div class="card" id="error" hidden></div>
+
+  <div class="card">
+    <strong>動作チェック</strong>
+    <table id="probeTable"></table>
+    <button class="sub-btn" id="copy">チェック結果をコピー</button>
+  </div>
+
+  <button id="make" disabled>つくる（先頭15秒）</button>
+
+  <div class="card" id="progressCard" hidden>
+    <div id="status"></div>
+    <progress id="bar" max="1" value="0"></progress>
+    <p class="note">生成中は画面をそのままにしてください。</p>
+    <button class="sub-btn" id="cancel">キャンセル</button>
+  </div>
+
+  <div class="card" id="done" hidden>
+    <video id="preview" controls playsinline></video>
+    <p class="note" id="resultInfo"></p>
+    <button id="share">共有する</button>
+    <button class="sub-btn" id="save">保存する</button>
+  </div>
+</main>
+
+<script type="module">
+// ===== CFG =====
+const CFG = {
+  lib: [ // バージョン固定。上が失敗したら下を使う
+    'https://cdn.jsdelivr.net/npm/mediabunny@1.66.2/dist/bundles/mediabunny.min.mjs',
+    'https://cdn.jsdelivr.net/npm/mediabunny@1.66.2/+esm',
+  ],
+  width: 720, height: 1280, fps: 30, seconds: 15,
+  videoBitrate: 5_500_000, audioBitrate: 128_000,
+  sampleRate: 48000, channels: 2,
+  maxSeconds: 180, maxBytes: 1024 ** 3,
+  fadeSeconds: 0.5,       // 短い動画の末尾フェード
+  durationTolerance: 0.1, // 出力検証
+};
+
+// ===== 状態 =====
+const S = { phase:'IDLE', file:null, meta:null, resultBlob:null, resultUrl:null,
+            cancelFlag:false, env:null, probe:new Map(), lib:null, libUrl:'' };
+
+const $ = (id) => document.getElementById(id);
+class Canceled extends Error {}
+
+// ===== ui: 共通 =====
+function setProbe(key, value) {
+  S.probe.set(key, value);
+  $('probeTable').replaceChildren(...[...S.probe].map(([k, v]) => {
+    const tr = document.createElement('tr');
+    for (const t of [k, v]) { const td = document.createElement('td'); td.textContent = t; tr.append(td); }
+    return tr;
+  }));
+}
+const okng = (b) => (b ? 'OK' : 'NG');
+function showError(msg) { $('error').textContent = msg; $('error').hidden = !msg; }
+function setPhase(p) {
+  S.phase = p;
+  const busy = p === 'RENDER' || p === 'PROBE';
+  $('pick').disabled = busy;
+  $('pickLabel').classList.toggle('disabled', busy);
+  $('make').disabled = !(p === 'READY' || p === 'DONE');
+  $('progressCard').hidden = p !== 'RENDER';
+  $('done').hidden = p !== 'DONE';
+}
+function progress(text, ratio) { $('status').textContent = text; $('bar').value = ratio; }
+
+// ===== probe =====
+async function loadLib() {
+  let last;
+  for (const url of CFG.lib) {
+    try { S.lib = await import(url); S.libUrl = url; return; } catch (e) { last = e; }
+  }
+  throw new Error('ライブラリを読み込めません。通信状態を確認してください。\n' + last?.message);
+}
+
+async function probeEnv() {
+  const apis = ['VideoEncoder', 'VideoDecoder', 'AudioEncoder'];
+  setProbe('ブラウザ', navigator.userAgent);
+  setProbe('https', okng(window.isSecureContext));
+  for (const a of apis) setProbe(a, okng(a in window));
+  if (!apis.every((a) => a in window)) {
+    throw new Error('このブラウザは動画の書き出しに対応していません。Android の Chrome で https のページを開いてください。');
+  }
+  await loadLib();
+  setProbe('ライブラリ', S.libUrl.endsWith('+esm') ? 'OK (+esm)' : 'OK (bundles)');
+  const M = S.lib;
+  const avc = await M.canEncodeVideo('avc', { width:CFG.width, height:CFG.height,
+    frameRate:CFG.fps, quality:new M.Quality({ bitrate:CFG.videoBitrate }) });
+  const aac = await M.canEncodeAudio('aac', { numberOfChannels:CFG.channels,
+    sampleRate:CFG.sampleRate, quality:new M.Quality({ bitrate:CFG.audioBitrate }) });
+  setProbe('H.264 書き出し', okng(avc));
+  setProbe('AAC 書き出し', okng(aac));
+  S.env = { avc, aac };
+  if (!avc || !aac) throw new Error(`この端末では ${!avc ? 'H.264' : 'AAC'} の書き出しができないため、生成できません。`);
+}
+
+const openInput = (blob) =>
+  new S.lib.Input({ source:new S.lib.BlobSource(blob), formats:S.lib.ALL_FORMATS });
+
+async function probeFile(file) {
+  for (const k of [...S.probe.keys()]) if (k.startsWith('動画: ')) S.probe.delete(k);
+  setProbe('動画: ファイル', `${file.name} (${(file.size / 1e6).toFixed(1)}MB)`);
+  if (file.size > CFG.maxBytes) throw new Error('ファイルが1GBを超えています。');
+
+  const input = openInput(file);
+  try {
+    const video = await input.getPrimaryVideoTrack();
+    if (!video) throw new Error('映像が見つかりません。');
+    const audio = await input.getPrimaryAudioTrack();
+    const codec = await video.getCodec();
+    const codecString = await video.getCodecParameterString();
+    const width = await video.getDisplayWidth();
+    const height = await video.getDisplayHeight();
+    const rotation = await video.getRotation();
+    const hdr = await video.hasHighDynamicRange();
+    const first = await video.getFirstTimestamp();
+    const duration = (await input.computeDuration()) - first;
+    const canDecode = await video.canDecode();
+
+    setProbe('動画: コーデック', `${codec ?? '不明'} ${codecString ?? ''}`);
+    setProbe('動画: 表示サイズ', `${width}x${height}（回転 ${rotation}度）`);
+    setProbe('動画: 長さ', `${duration.toFixed(2)}秒（先頭 ${first.toFixed(3)}秒）`);
+    setProbe('動画: HDR', hdr ? 'あり' : 'なし');
+    setProbe('動画: 音声', audio ? String(await audio.getCodec()) : 'なし');
+    setProbe('動画: 読み込み(decode)', okng(canDecode));
+
+    if (!canDecode) throw new Error('この動画は端末で読み込めません。\nカメラ設定で「H.264」を選び、「HDR10+」をOFFにして撮り直してください。');
+    if (duration > CFG.maxSeconds) throw new Error(`動画が長すぎます（${Math.round(duration)}秒）。${CFG.maxSeconds}秒以内にしてください。`);
+    S.meta = { first, duration, hdr };
+  } finally {
+    input.dispose();
+  }
+}
+
+// ===== render =====
+async function render(file) {
+  const M = S.lib;
+  const { first, duration } = S.meta;
+  const total = CFG.fps * CFG.seconds;
+  const canvas = document.createElement('canvas');
+  canvas.width = CFG.width; canvas.height = CFG.height;
+  const ctx = canvas.getContext('2d', { alpha:false });
+
+  const input = openInput(file);
+  let output;
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    const sink = new M.CanvasSink(track, { width:CFG.width, height:CFG.height, fit:'cover', poolSize:2 });
+
+    output = new M.Output({ format:new M.Mp4OutputFormat(), target:new M.BufferTarget() });
+    const videoSource = new M.CanvasSource(canvas,
+      { codec:'avc', quality:new M.Quality({ bitrate:CFG.videoBitrate }) });
+    const audioSource = new M.AudioBufferSource(
+      { codec:'aac', quality:new M.Quality({ bitrate:CFG.audioBitrate }) });
+    output.addVideoTrack(videoSource, { frameRate:CFG.fps });
+    output.addAudioTrack(audioSource);
+    await output.start();
+
+    // この段階の音声は無音（BGMと原音は後の段階で追加）
+    await audioSource.add(new AudioBuffer({ numberOfChannels:CFG.channels,
+      length:CFG.sampleRate * CFG.seconds, sampleRate:CFG.sampleRate }));
+    audioSource.close();
+
+    // ソース時刻は単調増加。動画より後ろは最後の時刻に固定する（静止）
+    const last = first + Math.max(0, duration - 0.001);
+    const times = Array.from({ length:total }, (_, n) => Math.min(first + n / CFG.fps, last));
+    const short = duration < CFG.seconds;
+
+    let n = 0, decoded = false;
+    const hold = document.createElement('canvas'); // 直近のソースフレーム（フェード用）
+    hold.width = CFG.width; hold.height = CFG.height;
+    const holdCtx = hold.getContext('2d', { alpha:false });
+
+    for await (const wrapped of sink.canvasesAtTimestamps(times)) {
+      if (S.cancelFlag) throw new Canceled();
+      if (wrapped) { holdCtx.drawImage(wrapped.canvas, 0, 0); decoded = true; }
+      if (!decoded) throw new Error('映像フレームを取り出せませんでした。');
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, CFG.width, CFG.height);
+      const t = n / CFG.fps;
+      if (short) ctx.globalAlpha = Math.min(1, Math.max(0, (CFG.seconds - t - 1 / CFG.fps) / CFG.fadeSeconds));
+      ctx.drawImage(hold, 0, 0);
+      await videoSource.add(t, 1 / CFG.fps); // await でバックプレッシャ
+      n++;
+      if (n % 5 === 0 || n === total) progress(`書き出し ${n}/${total}フレーム`, n / total);
+    }
+    if (n !== total) throw new Error(`フレーム数が不足しています（${n}/${total}）。`);
+
+    videoSource.close();
+    progress('仕上げ中…', 1);
+    await output.finalize();
+    return new Blob([output.target.buffer], { type:'video/mp4' });
+  } catch (e) {
+    if (output && output.state !== 'finalized') await output.cancel().catch(() => {});
+    throw e;
+  } finally {
+    input.dispose();
+  }
+}
+
+async function verify(blob) {
+  const input = openInput(blob);
+  try {
+    const v = await input.getPrimaryVideoTrack();
+    const a = await input.getPrimaryAudioTrack();
+    const d = await input.computeDuration();
+    const got = { d, w:v && await v.getDisplayWidth(), h:v && await v.getDisplayHeight(),
+                  vc:v && await v.getCodec(), ac:a && await a.getCodec() };
+    const ok = Math.abs(d - CFG.seconds) <= CFG.durationTolerance && got.w === CFG.width &&
+               got.h === CFG.height && got.vc === 'avc' && got.ac === 'aac';
+    if (!ok) throw new Error('生成に失敗しました（検証エラー）\n' + JSON.stringify(got));
+    return got;
+  } finally {
+    input.dispose();
+  }
+}
+
+// ===== ui: 操作 =====
+function fileName() {
+  const d = new Date(), p = (v) => String(v).padStart(2, '0');
+  return `reel_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.mp4`;
+}
+
+$('pick').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = '';
+  if (!file || !S.env?.avc || !S.env?.aac) return;
+  showError(''); S.file = null; S.meta = null; setPhase('PROBE');
+  try {
+    await probeFile(file);
+    S.file = file; setPhase('READY');
+    if (S.meta.hdr) showError('HDR動画です。色が薄く出る場合はカメラの「HDR10+」をOFFにしてください。');
+  } catch (e) {
+    showError(e.message); setPhase('IDLE');
+  }
+});
+
+$('make').addEventListener('click', async () => {
+  showError(''); S.cancelFlag = false; setPhase('RENDER'); progress('準備中…', 0);
+  let lock;
+  try {
+    lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    const started = performance.now();
+    const blob = await render(S.file);
+    const info = await verify(blob);
+    const sec = ((performance.now() - started) / 1000).toFixed(1);
+    S.resultBlob = blob;
+    S.resultName = fileName();
+    if (S.resultUrl) URL.revokeObjectURL(S.resultUrl);
+    S.resultUrl = URL.createObjectURL(blob);
+    $('preview').src = S.resultUrl;
+    const text = `${sec}秒で生成 / ${(blob.size / 1e6).toFixed(1)}MB / ${info.d.toFixed(2)}秒 ${info.w}x${info.h}`;
+    $('resultInfo').textContent = text;
+    setProbe('動画: 生成結果', text);
+    const shareFile = new File([blob], S.resultName, { type:'video/mp4' });
+    $('share').hidden = !navigator.canShare?.({ files:[shareFile] });
+    setPhase('DONE');
+  } catch (e) {
+    if (!(e instanceof Canceled)) {
+      showError(e.message || String(e));
+      setProbe('動画: 生成エラー', `${e.name}: ${e.message}`);
+    }
+    setPhase('READY');
+  } finally {
+    lock?.release().catch(() => {});
+  }
+});
+
+$('cancel').addEventListener('click', () => { S.cancelFlag = true; });
+
+$('share').addEventListener('click', async () => {
+  const file = new File([S.resultBlob], S.resultName, { type:'video/mp4' });
+  try { await navigator.share({ files:[file] }); }
+  catch (e) { if (e.name !== 'AbortError') showError('共有できませんでした。「保存する」を使ってください。\n' + e.message); }
+});
+
+$('save').addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = S.resultUrl; a.download = S.resultName; a.click();
+});
+
+$('copy').addEventListener('click', async () => {
+  const text = [...S.probe].map(([k, v]) => `${k}: ${v}`).join('\n');
+  try { await navigator.clipboard.writeText(text); $('copy').textContent = 'コピーしました'; }
+  catch { showError(text); }
+});
+
+setPhase('PROBE');
+probeEnv().then(() => setPhase('IDLE'))
+  .catch((e) => { showError(e.message); setPhase('IDLE'); $('pickLabel').classList.add('disabled'); });
+</script>
+</body>
+</html>
