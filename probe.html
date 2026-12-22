@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>リール生成ツール 実機プローブ</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 16px 40px;
+    font-family: "Hiragino Maru Gothic ProN", "Zen Maru Gothic", sans-serif;
+    background: #fdf6ec; color: #3a2e28; line-height: 1.6;
+  }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { font-size: 14px; color: #7a6a5f; margin: 0 0 18px; }
+  .card {
+    background: #fff; border-radius: 16px; padding: 16px;
+    box-shadow: 0 2px 10px rgba(90,60,30,.08); margin-bottom: 16px;
+  }
+  .card h2 { font-size: 16px; margin: 0 0 10px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { padding: 7px 0; border-bottom: 1px dashed #eadfce; font-size: 15px; }
+  li:last-child { border-bottom: none; }
+  .ok::before { content: "○ "; color: #2e9e5b; font-weight: 700; }
+  .ng::before { content: "× "; color: #d64545; font-weight: 700; }
+  .wait::before { content: "… "; color: #b39b7d; font-weight: 700; }
+  .detail { display: block; font-size: 13px; color: #7a6a5f; margin-left: 1.4em; word-break: break-all; }
+  label.pick {
+    display: block; text-align: center; padding: 20px 12px; border-radius: 16px;
+    background: #ff8a5c; color: #fff; font-size: 18px; font-weight: 700;
+    box-shadow: 0 4px 14px rgba(255,138,92,.4); cursor: pointer;
+  }
+  label.pick small { display: block; font-size: 13px; font-weight: 400; margin-top: 4px; }
+  input[type=file] { display: none; }
+  #verdict { font-size: 17px; font-weight: 700; }
+  button {
+    width: 100%; padding: 16px; border: none; border-radius: 16px;
+    background: #3a2e28; color: #fff; font-size: 16px; font-weight: 700; cursor: pointer;
+  }
+  button:disabled { background: #cbb9a6; }
+  .note { font-size: 13px; color: #7a6a5f; }
+</style>
+</head>
+<body>
+<h1>実機プローブ</h1>
+<p class="sub">Instagramリール自動生成ツールが、このスマホのブラウザで成立するか白黒つける画面。動画は端末の外に出ません（ライブラリだけネットから読み込みます）。</p>
+
+<div class="card">
+  <h2>1. ブラウザの能力</h2>
+  <ul id="env"><li class="wait">確認中</li></ul>
+</div>
+
+<div class="card">
+  <h2>2. いつものカメラ動画で確認</h2>
+  <label class="pick" for="file">動画を選ぶ
+    <small>Galaxy標準カメラで撮った普段の動画（HEVC/HDRのまま）</small>
+  </label>
+  <input type="file" id="file" accept="video/*">
+  <ul id="fileResult" style="margin-top:12px"></ul>
+</div>
+
+<div class="card">
+  <h2>判定</h2>
+  <p id="verdict">動画を選ぶと判定が出るよ</p>
+  <button id="copy" disabled>結果をコピーして Muse に貼る</button>
+  <p class="note" id="copyNote"></p>
+</div>
+
+<script type="module">
+const lines = [];
+const envEl = document.getElementById('env');
+const fileEl = document.getElementById('fileResult');
+const verdictEl = document.getElementById('verdict');
+const copyBtn = document.getElementById('copy');
+
+function row(listEl, ok, label, detail) {
+  const li = document.createElement('li');
+  li.className = ok === null ? 'wait' : ok ? 'ok' : 'ng';
+  li.textContent = label;
+  if (detail) {
+    const s = document.createElement('span');
+    s.className = 'detail';
+    s.textContent = detail;
+    li.appendChild(s);
+  }
+  listEl.appendChild(li);
+  lines.push(`${ok === null ? '…' : ok ? '○' : '×'} ${label}${detail ? ' / ' + detail : ''}`);
+  return li;
+}
+
+let mb = null;
+let envOk = false;
+
+async function loadMediabunny() {
+  const urls = [
+    'https://cdn.jsdelivr.net/npm/mediabunny@1.66.2/dist/bundles/mediabunny.min.mjs',
+    'https://cdn.jsdelivr.net/npm/mediabunny@1.66.2/+esm',
+  ];
+  let lastErr;
+  for (const u of urls) {
+    try { return { mod: await import(u), url: u }; }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr;
+}
+
+async function probeEnv() {
+  envEl.innerHTML = '';
+  lines.push(`UA: ${navigator.userAgent}`);
+  row(envEl, window.isSecureContext, '安全な接続（https）で開いている',
+      window.isSecureContext ? '' : 'WebCodecsはhttpsでしか使えない。GitHub Pagesの住所で開いてね');
+  for (const name of ['VideoEncoder', 'VideoDecoder', 'AudioEncoder', 'AudioDecoder']) {
+    row(envEl, name in window, `${name} がある`);
+  }
+  try {
+    const { mod, url } = await loadMediabunny();
+    mb = mod;
+    row(envEl, true, 'Mediabunny を読み込めた', url);
+  } catch (e) {
+    row(envEl, false, 'Mediabunny を読み込めなかった', String(e && e.message || e));
+    return;
+  }
+  try {
+    const v = await mb.canEncodeVideo('avc', { width: 720, height: 1280, frameRate: 30, bitrate: 5_500_000 });
+    row(envEl, !!v, 'H.264で 720×1280 / 30fps を書き出せる');
+    const a = await mb.canEncodeAudio('aac', { numberOfChannels: 2, sampleRate: 48000, bitrate: 128_000 });
+    row(envEl, !!a, 'AAC音声（2ch / 48kHz）を書き出せる');
+    envOk = !!v && !!a;
+  } catch (e) {
+    row(envEl, false, '書き出し能力の確認でエラー', String(e && e.message || e));
+  }
+  // HEVCデコードの素の対応（実ファイル確認の前段）
+  if ('VideoDecoder' in window) {
+    for (const codec of ['hev1.1.6.L150.B0', 'hvc1.1.6.L150.B0']) {
+      try {
+        const s = await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080 });
+        row(envEl, !!s.supported, `HEVCデコード対応 (${codec})`);
+      } catch (e) {
+        row(envEl, false, `HEVCデコード対応 (${codec})`, String(e && e.message || e));
+      }
+    }
+  }
+  copyBtn.disabled = false;
+}
+
+async function probeFile(file) {
+  fileEl.innerHTML = '';
+  lines.push(`--- ファイル: ${file.name} (${(file.size / 1048576).toFixed(1)}MB, ${file.type || 'type不明'})`);
+  if (!mb) { row(fileEl, false, 'Mediabunny未読み込みのため確認できない'); return; }
+  const wait = row(fileEl, null, '読み取り中');
+  try {
+    const input = new mb.Input({ formats: mb.ALL_FORMATS, source: new mb.BlobSource(file) });
+    const format = await input.getFormat();
+    const duration = await input.computeDuration();
+    const vt = await input.getPrimaryVideoTrack();
+    const at = await input.getPrimaryAudioTrack();
+    wait.remove(); lines.pop();
+    row(fileEl, true, 'ファイル形式を読めた', `${format && format.name || '?'} / 尺 ${duration.toFixed(1)}秒`);
+    if (!vt) { row(fileEl, false, '映像トラックがない'); return; }
+    const codec = await vt.getCodec();
+    const w = await vt.getDisplayWidth();
+    const h = await vt.getDisplayHeight();
+    const rot = await vt.getRotation();
+    row(fileEl, true, '映像コーデック', `${codec} / ${w}×${h} / 回転${rot}°`);
+    if (typeof vt.hasHighDynamicRange === 'function') {
+      try { row(fileEl, true, 'HDRかどうか', (await vt.hasHighDynamicRange()) ? 'HDRあり' : 'HDRなし'); } catch {}
+    }
+    const canV = await vt.canDecode();
+    row(fileEl, !!canV, 'この動画をブラウザでデコードできる（最重要）',
+        canV ? '' : '不可ならカメラ設定で「H.264 / HDR10+ OFF」にする必要がある');
+    let canA = null;
+    if (at) {
+      const ac = await at.getCodec();
+      canA = await at.canDecode();
+      row(fileEl, !!canA, '音声トラック', `${ac} / ${await at.getSampleRate()}Hz / ${await at.getNumberOfChannels()}ch`);
+    } else {
+      row(fileEl, true, '音声トラックなし（無音で生成する設計なので問題なし）');
+    }
+    const verdict = envOk && canV
+      ? '判定: このまま設計どおり作れる。Claudeに実装を渡してOK'
+      : !canV
+        ? '判定: 入力動画のデコードが壁。カメラ設定の変更案内を仕様に入れるか、設計を見直す'
+        : '判定: 書き出し側に不足あり。結果をコピーして相談してね';
+    verdictEl.textContent = verdict;
+    lines.push(verdict);
+  } catch (e) {
+    wait.remove(); lines.pop();
+    row(fileEl, false, '読み取りでエラー', String(e && e.message || e));
+    verdictEl.textContent = '判定: エラーが出た。結果をコピーして Muse に貼ってね';
+  }
+  copyBtn.disabled = false;
+}
+
+document.getElementById('file').addEventListener('change', (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) probeFile(f);
+});
+
+copyBtn.addEventListener('click', async () => {
+  const text = '【実機プローブ結果】\n' + lines.join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    document.getElementById('copyNote').textContent = 'コピーしたよ。Museのチャットに貼ってね。';
+  } catch {
+    document.getElementById('copyNote').textContent = text;
+  }
+});
+
+probeEnv();
+</script>
+</body>
+</html>
